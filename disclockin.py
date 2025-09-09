@@ -500,27 +500,51 @@ async def get_day_stats_for_user(user_id, for_date=None):
         embed.set_footer(text="You are currently CLOCKED IN.")
     return embed
 
-# ======= Dashboard Embed =======
+# ======= Dashboard Embed: Only Currently Clocked-In Users =======
 async def calc_dashboard_embed():
     now = now_local()
     today = now.date()
     emprows = await run_db("SELECT user_id FROM users WHERE role='employee'", fetchall=True)
     user_ids = [r[0] for r in emprows]
     embed = discord.Embed(
-        title=f"📊 Attendance Dashboard — {today.strftime('%Y-%m-%d')}",
+        title=f"📊 Currently Clocked-In — {today.strftime('%Y-%m-%d')}",
         color=discord.Color.green(),
-        description=f"Live attendance and shift overview ({SHIFT_START.strftime('%H:%M')}–{SHIFT_END.strftime('%H:%M')} {TIMEZONE_STR})"
+        description=f"Active staff within shift hours ({SHIFT_START.strftime('%H:%M')}–{SHIFT_END.strftime('%H:%M')} {TIMEZONE_STR})"
     )
+
+    clocked_in_found = False
     for uid in user_ids:
-        member = await bot.fetch_user(uid)
-        stats = await get_day_stats_for_user(uid)
-        worked = stats.fields[0].value
-        breaks = stats.fields[1].value
-        embed.add_field(
-            name=member.display_name,
-            value=f"**Hours:** {worked}\n**Breaks:** {breaks}",
-            inline=False
+        # Check if user is currently clocked in (clockin after last clockout in today's shift window)
+        start_local = tz.localize(datetime.combine(today, SHIFT_START))
+        end_local = tz.localize(datetime.combine(today, SHIFT_END))
+        start_utc = start_local.astimezone(utc)
+        end_utc = end_local.astimezone(utc)
+        events = await run_db(
+            "SELECT action, ts FROM events WHERE user_id=? AND ts BETWEEN ? AND ? ORDER BY ts ASC",
+            (uid, start_utc.isoformat(), end_utc.isoformat()),
+            fetchall=True
         )
+        clocked_in = False
+        for action, ts in events:
+            if action == "clockin":
+                clocked_in = True
+            elif action == "clockout":
+                clocked_in = False
+        if clocked_in:
+            member = await bot.fetch_user(uid)
+            stats = await get_day_stats_for_user(uid)
+            worked = stats.fields[0].value
+            breaks = stats.fields[1].value
+            embed.add_field(
+                name=member.display_name,
+                value=f"**Hours:** {worked}\n**Breaks:** {breaks}",
+                inline=False
+            )
+            clocked_in_found = True
+    if not clocked_in_found:
+        embed.description += "\n\nNo employees are currently clocked in."
+
+    # Optionally show next holidays (leave as before)
     hols = await run_db("SELECT date, reason FROM holidays WHERE date>=? ORDER BY date ASC LIMIT 3",
                         (today.isoformat(),), fetchall=True)
     if hols:
@@ -567,8 +591,23 @@ async def daily_reports():
             )
         except Exception as e:
             print(f"Failed to send report for {uid}: {e}")
+# ======= Hourly Purge Task for Dashboard Channel =======
+async def purge_channel(channel):
+    try:
+        await channel.purge()
+        print(f"Purged channel {channel.id} at {datetime.now()}")
+    except Exception as e:
+        print(f"Failed to purge channel {channel.id}: {e}")
+
+@tasks.loop(hours=1)
+async def purge_dashboard_channel():
+    channel = bot.get_channel(DASHBOARD_CHANNEL_ID)
+    if channel:
+        await purge_channel(channel)
+
 
 # ======= Bot Startup =======
+
 @bot.event
 async def on_ready():
     await db_init()
@@ -581,6 +620,8 @@ async def on_ready():
         live_dashboard.start()
     if not daily_reports.is_running():
         daily_reports.start()
+    if not purge_dashboard_channel.is_running():
+        purge_dashboard_channel.start()
     print(f"AttendanceBot ready! {bot.user} (ID {bot.user.id})")
 
 if __name__ == '__main__':
